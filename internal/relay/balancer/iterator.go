@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -21,10 +22,9 @@ type Iterator struct {
 }
 
 // NewIterator 创建负载均衡迭代器
-// 自动处理：策略排序 + 粘性通道提前
-func NewIterator(group model.Group, apiKeyID int, requestModel string) *Iterator {
-	b := GetBalancer(group.Mode)
-	candidates := b.Candidates(group.Items)
+// 自动处理：嵌套分组展开 + 各层策略排序 + 粘性通道提前
+func NewIterator(group model.Group, apiKeyID int, requestModel string, ctx context.Context) *Iterator {
+	candidates := expandCandidates(group, ctx)
 
 	stickyIdx := -1
 	if group.SessionKeepTime > 0 {
