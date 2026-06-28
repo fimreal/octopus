@@ -50,6 +50,7 @@ function EditDialogContent({ group, displayMembers, isSubmitting, onSubmit }: Ed
                 <GroupEditor
                     key={`edit-group-${group.id}`}
                     initial={{
+                        id: group.id,
                         name: group.name,
                         match_regex: group.match_regex ?? '',
                         mode: group.mode,
@@ -92,15 +93,30 @@ export function GroupCard({ group }: { group: Group }) {
     const displayMembers = useMemo((): SelectedMember[] =>
         [...(group.items || [])]
             .sort((a, b) => a.priority - b.priority)
-            .map((item) => ({
-                id: modelChannelKey(item.channel_id, item.model_name),
-                name: item.model_name,
-                enabled: enabledByKey.get(modelChannelKey(item.channel_id, item.model_name)) ?? true,
-                channel_id: item.channel_id,
-                channel_name: channelNameByKey.get(modelChannelKey(item.channel_id, item.model_name)) ?? `Channel ${item.channel_id}`,
-                item_id: item.id,
-                weight: item.weight,
-            })),
+            .map((item) => {
+                if (item.ref_group_id != null) {
+                    // 分组引用项：channel_id=0，model_name 存被引用分组名
+                    return {
+                        id: `ref-${item.ref_group_id}`,
+                        name: item.model_name,
+                        enabled: true,
+                        channel_id: 0,
+                        channel_name: '',
+                        ref_group_id: item.ref_group_id,
+                        item_id: item.id,
+                        weight: item.weight,
+                    };
+                }
+                return {
+                    id: modelChannelKey(item.channel_id, item.model_name),
+                    name: item.model_name,
+                    enabled: enabledByKey.get(modelChannelKey(item.channel_id, item.model_name)) ?? true,
+                    channel_id: item.channel_id,
+                    channel_name: channelNameByKey.get(modelChannelKey(item.channel_id, item.model_name)) ?? `Channel ${item.channel_id}`,
+                    item_id: item.id,
+                    weight: item.weight,
+                };
+            }),
         [group.items, channelNameByKey, enabledByKey]
     );
 
@@ -191,12 +207,10 @@ export function GroupCard({ group }: { group: Group }) {
         const items_to_add = values.members
             .map((m, idx) => ({ m, priority: idx + 1 }))
             .filter(({ m }) => typeof m.item_id !== 'number')
-            .map(({ m, priority }) => ({
-                channel_id: m.channel_id,
-                model_name: m.name,
-                priority,
-                weight: m.weight ?? 1,
-            }));
+            .map(({ m, priority }) => m.ref_group_id != null
+                ? { ref_group_id: m.ref_group_id, channel_id: 0, model_name: m.name, priority, weight: m.weight ?? 1 }
+                : { channel_id: m.channel_id, model_name: m.name, priority, weight: m.weight ?? 1 }
+            );
 
         const items_to_update = values.members
             .map((m, idx) => ({ m, priority: idx + 1 }))

@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -48,6 +50,68 @@ func getGroupList(c *gin.Context) {
 	resp.Success(c, groups)
 }
 
+// validateGroupRefs 校验一组新增的分组引用项：
+//  1. 不允许引用自身；
+//  2. 被引用的分组必须存在；
+//  3. 应用本次新增后，整个引用图不能出现环。
+// 当 selfID 为 0（创建场景，分组尚无 ID）时跳过环检测，因为新分组不可能被现存分组引用。
+func validateGroupRefs(ctx context.Context, selfID int, items []model.GroupItemAddRequest) error {
+	var newRefs []int
+	seen := map[int]bool{}
+	for _, item := range items {
+		if item.RefGroupID == nil || *item.RefGroupID == 0 {
+			continue
+		}
+		rid := *item.RefGroupID
+		if rid == selfID && selfID != 0 {
+			return fmt.Errorf("分组不能引用自身")
+		}
+		if _, err := op.GroupGet(rid, ctx); err != nil {
+			return fmt.Errorf("被引用的分组 %d 不存在", rid)
+		}
+		if !seen[rid] {
+			seen[rid] = true
+			newRefs = append(newRefs, rid)
+		}
+	}
+	if selfID == 0 || len(newRefs) == 0 {
+		return nil
+	}
+	// 构建写入后的引用图
+	graph := op.GroupRefGraph()
+	if graph[selfID] == nil {
+		graph[selfID] = map[int]bool{}
+	}
+	for _, rid := range newRefs {
+		graph[selfID][rid] = true
+	}
+	// 从 selfID 出发沿引用链 DFS，若能回到 selfID 即存在环
+	visited := map[int]bool{}
+	var reaches func(gid int) bool
+	reaches = func(gid int) bool {
+		if gid == selfID {
+			return true
+		}
+		if visited[gid] {
+			return false
+		}
+		visited[gid] = true
+		for next := range graph[gid] {
+			if reaches(next) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, rid := range newRefs {
+		clear(visited)
+		if reaches(rid) {
+			return fmt.Errorf("检测到循环引用：分组 %d -> 分组 %d 会形成环，请先移除对方对你的引用", selfID, rid)
+		}
+	}
+	return nil
+}
+
 func createGroup(c *gin.Context) {
 	var group model.Group
 	if err := c.ShouldBindJSON(&group); err != nil {
@@ -60,6 +124,21 @@ func createGroup(c *gin.Context) {
 			resp.Error(c, http.StatusBadRequest, err.Error())
 			return
 		}
+	}
+	// 校验分组引用项：自引用 / 目标不存在 / 循环引用
+	addReqs := make([]model.GroupItemAddRequest, 0, len(group.Items))
+	for _, item := range group.Items {
+		addReqs = append(addReqs, model.GroupItemAddRequest{
+			ChannelID:  item.ChannelID,
+			ModelName:  item.ModelName,
+			RefGroupID: item.RefGroupID,
+			Priority:   item.Priority,
+			Weight:     item.Weight,
+		})
+	}
+	if err := validateGroupRefs(c.Request.Context(), group.ID, addReqs); err != nil {
+		resp.Error(c, http.StatusBadRequest, err.Error())
+		return
 	}
 	if err := op.GroupCreate(&group, c.Request.Context()); err != nil {
 		resp.Error(c, http.StatusInternalServerError, err.Error())
@@ -80,6 +159,11 @@ func updateGroup(c *gin.Context) {
 			resp.Error(c, http.StatusBadRequest, err.Error())
 			return
 		}
+	}
+	// 校验新增分组引用项：自引用 / 目标不存在 / 循环引用
+	if err := validateGroupRefs(c.Request.Context(), req.ID, req.ItemsToAdd); err != nil {
+		resp.Error(c, http.StatusBadRequest, err.Error())
+		return
 	}
 	group, err := op.GroupUpdate(&req, c.Request.Context())
 	if err != nil {
@@ -102,23 +186,3 @@ func deleteGroup(c *gin.Context) {
 	}
 	resp.Success(c, "group deleted successfully")
 }
-
-// func autoAddGroupItem(c *gin.Context) {
-// 	var req struct {
-// 		ID int `json:"id"`
-// 	}
-// 	if err := c.ShouldBindJSON(&req); err != nil {
-// 		resp.Error(c, http.StatusBadRequest, err.Error())
-// 		return
-// 	}
-// 	if req.ID <= 0 {
-// 		resp.Error(c, http.StatusBadRequest, "invalid id")
-// 		return
-// 	}
-// 	err := worker.AutoAddGroupItem(req.ID, c.Request.Context())
-// 	if err != nil {
-// 		resp.Error(c, http.StatusInternalServerError, err.Error())
-// 		return
-// 	}
-// 	resp.Success(c, nil)
-// }

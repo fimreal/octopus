@@ -7,6 +7,7 @@ import (
 	"github.com/bestruirui/octopus/internal/db"
 	"github.com/bestruirui/octopus/internal/model"
 	"github.com/bestruirui/octopus/internal/utils/cache"
+	"github.com/bestruirui/octopus/internal/utils/log"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -48,16 +49,82 @@ func GroupGetEnabledMap(name string, ctx context.Context) (model.Group, error) {
 		return group, nil
 	}
 
-	enabledItems := make([]model.GroupItem, 0, len(group.Items))
+	// 递归展开「分组引用」项为扁平的 channel+model 候选；启用 channel 过滤在递归内完成。
+	// 桶语义：每个被引用分组先按自身 mode 排成一个有序块，整体追加；最后由根分组 mode 统一排序。
+	items := flattenGroupItems(group, map[int]bool{group.ID: true})
+	group.Items = items
+	return group, nil
+}
+
+// flattenGroupItems 递归展开 group 中的引用项，返回扁平的启用候选列表。
+// visited 记录已访问的分组 ID，防止循环引用（A 引 B、B 引 A）导致无限递归。
+func flattenGroupItems(group model.Group, visited map[int]bool) []model.GroupItem {
+	result := make([]model.GroupItem, 0, len(group.Items))
 	for _, item := range group.Items {
+		if item.RefGroupID != nil {
+			child, ok := groupCache.Get(*item.RefGroupID)
+			if !ok {
+				log.Warnf("group %d references missing group %d, skipped", group.ID, *item.RefGroupID)
+				continue
+			}
+			if visited[*item.RefGroupID] {
+				log.Warnf("circular group reference detected: group %d -> group %d, skipped", group.ID, *item.RefGroupID)
+				continue
+			}
+			// 子分组按自身 mode 排成一个有序块后整体追加
+			childVisited := make(map[int]bool, len(visited)+1)
+			for k := range visited {
+				childVisited[k] = true
+			}
+			childVisited[child.ID] = true
+			childItems := flattenGroupItems(child, childVisited)
+			if len(childItems) == 0 {
+				continue
+			}
+			result = append(result, childItems...)
+			continue
+		}
+		// 普通项：过滤未启用 / 不存在的 channel
 		channel, ok := channelCache.Get(item.ChannelID)
 		if !ok || !channel.Enabled {
 			continue
 		}
-		enabledItems = append(enabledItems, item)
+		result = append(result, item)
 	}
-	group.Items = enabledItems
-	return group, nil
+	return result
+}
+
+// countGroupRefs 统计有多少分组引用了 refID（items 中存在 ref_group_id = refID 的引用项）。
+// 用于删除分组时阻止产生悬挂引用。
+func countGroupRefs(refID int) int {
+	count := 0
+	for _, g := range groupCache.GetAll() {
+		for _, item := range g.Items {
+			if item.RefGroupID != nil && *item.RefGroupID == refID {
+				count++
+				break // 每个分组最多计一次
+			}
+		}
+	}
+	return count
+}
+
+// GroupRefGraph 返回当前缓存中所有分组的引用关系图：map[groupID]set(refGroupID)。
+// 仅包含 RefGroupID 非 nil 的项；供 handler 做环检测用。
+func GroupRefGraph() map[int]map[int]bool {
+	graph := make(map[int]map[int]bool)
+	for _, g := range groupCache.GetAll() {
+		for _, item := range g.Items {
+			if item.RefGroupID == nil || *item.RefGroupID == 0 {
+				continue
+			}
+			if graph[g.ID] == nil {
+				graph[g.ID] = make(map[int]bool)
+			}
+			graph[g.ID][*item.RefGroupID] = true
+		}
+	}
+	return graph
 }
 
 func GroupCreate(group *model.Group, ctx context.Context) error {
@@ -151,11 +218,12 @@ func GroupUpdate(req *model.GroupUpdateRequest, ctx context.Context) (*model.Gro
 		newItems := make([]model.GroupItem, len(req.ItemsToAdd))
 		for i, item := range req.ItemsToAdd {
 			newItems[i] = model.GroupItem{
-				GroupID:   req.ID,
-				ChannelID: item.ChannelID,
-				ModelName: item.ModelName,
-				Priority:  item.Priority,
-				Weight:    item.Weight,
+				GroupID:    req.ID,
+				ChannelID:  item.ChannelID,
+				ModelName:  item.ModelName,
+				RefGroupID: item.RefGroupID,
+				Priority:   item.Priority,
+				Weight:     item.Weight,
 			}
 		}
 		if err := tx.Create(&newItems).Error; err != nil {
@@ -184,6 +252,11 @@ func GroupDel(id int, ctx context.Context) error {
 	group, ok := groupCache.Get(id)
 	if !ok {
 		return fmt.Errorf("group not found")
+	}
+
+	// 阻止删除被其它分组引用的分组，避免产生悬挂引用。
+	if refs := countGroupRefs(id); refs > 0 {
+		return fmt.Errorf("该分组被 %d 个其它分组引用，请先移除这些引用再删除", refs)
 	}
 
 	tx := db.GetDB().WithContext(ctx).Begin()

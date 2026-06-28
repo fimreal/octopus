@@ -354,7 +354,8 @@
             "submitting": "Creating..."
         },
         "card": {
-            "empty": "No rules"
+            "empty": "No rules",
+            "groupRef": "Group reference"
         },
         "detail": {
             "actions": {
@@ -380,7 +381,9 @@
             "autoAdd": "Auto Add",
             "clear": "Clear",
             "selectChannel": "Channel",
-            "selectModel": "Model"
+            "selectModel": "Model",
+            "addGroup": "Add Group",
+            "addGroupEmpty": "No groups available to reference"
         },
         "mode": {
             "roundRobin": "Round Robin",

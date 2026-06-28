@@ -20,6 +20,7 @@ export interface SelectedMember extends LLMChannel {
     id: string;
     item_id?: number;
     weight?: number;
+    ref_group_id?: number | null; // 非 null = 分组引用成员（channel_id=0，name=被引用分组名）
 }
 
 function reorderList<T>(list: T[], startIndex: number, endIndex: number): T[] {
@@ -57,9 +58,11 @@ function MemberItem({
     layoutScope?: string;
     dnd: MemberItemDnd;
 }) {
+    const t = useTranslations('group');
     const { Avatar: ModelAvatar } = getModelIcon(member.name);
     const [confirmDelete, setConfirmDelete] = useState(false);
     const isDisabled = member.enabled === false;
+    const isGroupRef = member.ref_group_id != null;
 
     return (
         <div
@@ -104,7 +107,7 @@ function MemberItem({
                 </div>
 
                 <span className={cn(isDisabled && 'opacity-70')}>
-                    <ModelAvatar size={18} />
+                    {isGroupRef ? <Layers className="size-[18px] text-primary" /> : <ModelAvatar size={18} />}
                 </span>
 
                 <div className="flex flex-col min-w-0 flex-1">
@@ -117,7 +120,9 @@ function MemberItem({
                         </TooltipTrigger>
                         <TooltipContent key={member.name}>{member.name}</TooltipContent>
                     </Tooltip>
-                    <span className="text-[10px] text-muted-foreground truncate leading-tight">{member.channel_name}</span>
+                    <span className="text-[10px] text-muted-foreground truncate leading-tight">
+                        {isGroupRef ? t('card.groupRef') : member.channel_name}
+                    </span>
                 </div>
 
                 {showWeight && (

@@ -354,7 +354,8 @@
             "submitting": "创建中..."
         },
         "card": {
-            "empty": "暂无规则"
+            "empty": "暂无规则",
+            "groupRef": "分组引用"
         },
         "detail": {
             "actions": {
@@ -379,6 +380,8 @@
             "addItem": "添加模型",
             "autoAdd": "自动添加",
             "clear": "清空",
+            "addGroup": "添加分组",
+            "addGroupEmpty": "无可引用的分组",
             "selectChannel": "渠道",
             "selectModel": "模型"
         },

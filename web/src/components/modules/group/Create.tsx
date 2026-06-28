@@ -43,6 +43,7 @@ export function CreateDialogContent() {
                         const items: GroupItem[] = members.map((member, index) => ({
                             channel_id: member.channel_id,
                             model_name: member.name,
+                            ref_group_id: member.ref_group_id ?? null,
                             priority: index + 1,
                             weight: member.weight ?? 1,
                         }));

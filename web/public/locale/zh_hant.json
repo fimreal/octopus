@@ -354,7 +354,8 @@
             "submitting": "建立中..."
         },
         "card": {
-            "empty": "暫無規則"
+            "empty": "暫無規則",
+            "groupRef": "分組參照"
         },
         "detail": {
             "actions": {
@@ -380,7 +381,9 @@
             "autoAdd": "自動新增",
             "clear": "清空",
             "selectChannel": "供應源",
-            "selectModel": "模型"
+            "selectModel": "模型",
+            "addGroup": "新增分組",
+            "addGroupEmpty": "無可參照的分組"
         },
         "mode": {
             "roundRobin": "輪詢",

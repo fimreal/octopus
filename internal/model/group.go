@@ -20,12 +20,13 @@ type Group struct {
 }
 
 type GroupItem struct {
-	ID        int    `json:"id" gorm:"primaryKey"`
-	GroupID   int    `json:"group_id" gorm:"not null;index:idx_group_channel_model,unique"` // 创建时不携带此字段,更新时需要
-	ChannelID int    `json:"channel_id" gorm:"not null;index:idx_group_channel_model,unique"`
-	ModelName string `json:"model_name" gorm:"not null;index:idx_group_channel_model,unique"`
-	Priority  int    `json:"priority"`
-	Weight    int    `json:"weight"`
+	ID         int    `json:"id" gorm:"primaryKey"`
+	GroupID    int    `json:"group_id" gorm:"not null;index:idx_group_channel_model,unique"` // 创建时不携带此字段,更新时需要
+	ChannelID  int    `json:"channel_id" gorm:"not null;index:idx_group_channel_model,unique"` // 引用项为 0
+	ModelName  string `json:"model_name" gorm:"not null;index:idx_group_channel_model,unique"` // 引用项存被引用分组名
+	RefGroupID *int   `json:"ref_group_id" gorm:"index"`                                        // 非 nil = 引用该分组，路由时递归展开
+	Priority   int    `json:"priority"`
+	Weight     int    `json:"weight"`
 }
 
 // GroupUpdateRequest 分组更新请求 - 仅包含变更的数据
@@ -42,11 +43,13 @@ type GroupUpdateRequest struct {
 }
 
 // GroupItemAddRequest 新增 item 请求
+// 普通项：ChannelID + ModelName；分组引用项：RefGroupID 非 nil（此时 ChannelID=0、ModelName=被引用分组名）
 type GroupItemAddRequest struct {
-	ChannelID int    `json:"channel_id" binding:"required"`
-	ModelName string `json:"model_name" binding:"required"`
-	Priority  int    `json:"priority,omitempty"`
-	Weight    int    `json:"weight,omitempty"`
+	ChannelID  int    `json:"channel_id"`                                       // 引用项为 0
+	ModelName  string `json:"model_name"`                                        // 引用项为被引用分组名
+	RefGroupID *int   `json:"ref_group_id,omitempty"`                            // 非 nil = 引用该分组
+	Priority   int    `json:"priority,omitempty"`
+	Weight     int    `json:"weight,omitempty"`
 }
 
 // GroupItemUpdateRequest 更新 item 请求

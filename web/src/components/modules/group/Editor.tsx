@@ -1,13 +1,21 @@
 'use client';
 
 import { useCallback, useMemo, useState, type FormEvent } from 'react';
-import { Check, ChevronDownIcon, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
+import { Check, ChevronDownIcon, Layers, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { useTranslations } from 'next-intl';
 import * as AccordionPrimitive from '@radix-ui/react-accordion';
 import { useModelChannelList, type LLMChannel } from '@/api/endpoints/model';
+import { useGroupList } from '@/api/endpoints/group';
 import { Button } from '@/components/ui/button';
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
+import {
+    Select,
+    SelectContent,
+    SelectItem,
+    SelectTrigger,
+    SelectValue,
+} from '@/components/ui/select';
 import { Accordion, AccordionContent, AccordionItem } from '@/components/ui/accordion';
 import { cn } from '@/lib/utils';
 import { getModelIcon } from '@/lib/model-icons';
@@ -21,6 +29,7 @@ import { HelpCircle } from 'lucide-react';
 
 
 export type GroupEditorValues = {
+    id?: number;
     name: string;
     match_regex: string;
     mode: GroupMode;
@@ -180,6 +189,8 @@ function SortSection({
     removingIds,
     showWeight,
     onClear,
+    availableGroups,
+    onAddGroupRef,
 }: {
     members: SelectedMember[];
     onReorder: (members: SelectedMember[]) => void;
@@ -188,13 +199,15 @@ function SortSection({
     removingIds: Set<string>;
     showWeight: boolean;
     onClear: () => void;
+    availableGroups: { id: number; name: string }[];
+    onAddGroupRef: (groupId: number, groupName: string) => void;
 }) {
     const t = useTranslations('group');
 
     return (
         <div className="rounded-xl border border-border/50 bg-muted/30 flex flex-col min-h-0">
-            <div className="flex items-center justify-between px-3 py-2 border-b border-border/30 bg-muted/50">
-                <span className="text-sm font-medium text-foreground">
+            <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-border/30 bg-muted/50">
+                <span className="text-sm font-medium text-foreground truncate">
                     {t('form.items')}
                     {members.length > 0 && (
                         <span className="ml-1.5 text-xs text-muted-foreground font-normal">
@@ -202,21 +215,44 @@ function SortSection({
                         </span>
                     )}
                 </span>
-                <button
-                    type="button"
-                    onClick={onClear}
-                    disabled={members.length === 0}
-                    className={cn(
-                        'flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium transition-colors',
-                        members.length === 0
-                            ? 'text-muted-foreground/50 cursor-not-allowed'
-                            : 'hover:bg-muted text-muted-foreground hover:text-foreground'
+                <div className="flex items-center gap-1.5 shrink-0">
+                    {availableGroups.length > 0 && (
+                        <Select
+                            value=""
+                            onValueChange={(v) => {
+                                const g = availableGroups.find((x) => `gref-${x.id}` === v);
+                                if (g) onAddGroupRef(g.id, g.name);
+                            }}
+                        >
+                            <SelectTrigger className="rounded-lg h-7 text-xs gap-1.5 w-auto min-w-0">
+                                <Layers className="size-3.5 text-muted-foreground shrink-0" />
+                                <SelectValue placeholder={t('form.addGroup')} />
+                            </SelectTrigger>
+                            <SelectContent>
+                                {availableGroups.map((g) => (
+                                    <SelectItem key={g.id} value={`gref-${g.id}`}>
+                                        {g.name}
+                                    </SelectItem>
+                                ))}
+                            </SelectContent>
+                        </Select>
                     )}
-                    title={t('form.clear')}
-                >
-                    <Trash2 className="size-3.5" />
-                    <span>{t('form.clear')}</span>
-                </button>
+                    <button
+                        type="button"
+                        onClick={onClear}
+                        disabled={members.length === 0}
+                        className={cn(
+                            'flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium transition-colors',
+                            members.length === 0
+                                ? 'text-muted-foreground/50 cursor-not-allowed'
+                                : 'hover:bg-muted text-muted-foreground hover:text-foreground'
+                        )}
+                        title={t('form.clear')}
+                    >
+                        <Trash2 className="size-3.5" />
+                        <span>{t('form.clear')}</span>
+                    </button>
+                </div>
             </div>
 
             <div className="flex-1 min-h-0">
@@ -251,6 +287,7 @@ export function GroupEditor({
 }) {
     const t = useTranslations('group');
     const { data: modelChannels = [] } = useModelChannelList();
+    const { data: allGroups = [] } = useGroupList();
 
     const [groupName, setGroupName] = useState(initial?.name ?? '');
     const [matchRegex, setMatchRegex] = useState(initial?.match_regex ?? '');
@@ -262,6 +299,18 @@ export function GroupEditor({
 
     const groupKey = normalizeKey(groupName);
     const regexKey = matchRegex.trim();
+
+    // 已选中的分组引用 ID，用于在分组选择器中过滤掉已添加的分组
+    const selectedRefIds = useMemo(
+        () => new Set(selectedMembers.filter((m) => m.ref_group_id != null).map((m) => m.ref_group_id as number)),
+        [selectedMembers],
+    );
+
+    const availableGroupRefs = useMemo(() => {
+        return allGroups
+            .filter((g) => g.id != null && g.id !== initial?.id && !selectedRefIds.has(g.id))
+            .map((g) => ({ id: g.id!, name: g.name }));
+    }, [allGroups, initial?.id, selectedRefIds]);
 
     const { matchedModelChannels, regexError } = useMemo(() => {
         const parseRegex = (input: string): RegExp => {
@@ -292,6 +341,23 @@ export function GroupEditor({
         setSelectedMembers((prev) => {
             if (prev.some((m) => m.id === key)) return prev;
             return [...prev, { ...channel, id: key, weight: 1 }];
+        });
+    }, []);
+
+    // 把一个分组作为「分组引用」加入已选成员。引用项 channel_id=0，name=分组名。
+    const handleAddGroupRef = useCallback((groupId: number, groupName: string) => {
+        const id = `ref-${groupId}`;
+        setSelectedMembers((prev) => {
+            if (prev.some((m) => m.id === id)) return prev;
+            return [...prev, {
+                id,
+                name: groupName,
+                enabled: true,
+                channel_id: 0,
+                channel_name: '',
+                ref_group_id: groupId,
+                weight: 1,
+            }];
         });
     }, []);
 
@@ -463,13 +529,17 @@ export function GroupEditor({
 
                     <div className="flex-1 min-h-0">
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 h-full min-h-0">
-                            <ModelPickerSection
-                                modelChannels={modelChannels}
-                                selectedMembers={selectedMembers}
-                                onAdd={handleAddMember}
-                                onAutoAdd={handleAutoAdd}
-                                autoAddDisabled={autoAddDisabled}
-                            />
+                            <div className="flex flex-col min-h-0">
+                                <div className="flex-1 min-h-0">
+                                    <ModelPickerSection
+                                        modelChannels={modelChannels}
+                                        selectedMembers={selectedMembers}
+                                        onAdd={handleAddMember}
+                                        onAutoAdd={handleAutoAdd}
+                                        autoAddDisabled={autoAddDisabled}
+                                    />
+                                </div>
+                            </div>
                             <SortSection
                                 members={selectedMembers}
                                 onReorder={setSelectedMembers}
@@ -478,6 +548,8 @@ export function GroupEditor({
                                 removingIds={removingIds}
                                 showWeight={mode === 4}
                                 onClear={handleClearMembers}
+                                availableGroups={availableGroupRefs}
+                                onAddGroupRef={handleAddGroupRef}
                             />
                         </div>
                     </div>
