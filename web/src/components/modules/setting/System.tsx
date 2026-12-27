@@ -1,13 +1,11 @@
-'use client';
-
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useTranslations } from 'next-intl';
-import { Monitor, Globe, Clock, Shield, HelpCircle, X } from 'lucide-react';
+import { useTranslations } from 'use-intl';
+import { Monitor, Globe, Clock, Shield, Filter, HelpCircle, X } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { useSettingList, useSetSetting, SettingKey } from '@/api/endpoints/setting';
-import { toast } from '@/components/common/Toast';
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/animate-ui/components/animate/tooltip';
+import { useSettingList, useSetSetting, SettingKey } from '@/api/setting';
+import { toast } from 'sonner';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 export function SettingSystem() {
     const t = useTranslations('setting');
@@ -18,16 +16,19 @@ export function SettingSystem() {
     const [statsSaveInterval, setStatsSaveInterval] = useState('');
     const [corsAllowOrigins, setCorsAllowOrigins] = useState('');
     const [corsInputValue, setCorsInputValue] = useState('');
+    const [modelFilter, setModelFilter] = useState('');
 
     const initialProxyUrl = useRef('');
     const initialStatsSaveInterval = useRef('');
     const initialCorsAllowOrigins = useRef('');
+    const initialModelFilter = useRef('');
 
     useEffect(() => {
         if (settings) {
             const proxy = settings.find(s => s.key === SettingKey.ProxyURL);
             const interval = settings.find(s => s.key === SettingKey.StatsSaveInterval);
             const cors = settings.find(s => s.key === SettingKey.CORSAllowOrigins);
+            const modelFilterSetting = settings.find(s => s.key === SettingKey.ModelFilter);
             if (proxy) {
                 queueMicrotask(() => setProxyUrl(proxy.value));
                 initialProxyUrl.current = proxy.value;
@@ -39,6 +40,10 @@ export function SettingSystem() {
             if (cors) {
                 queueMicrotask(() => setCorsAllowOrigins(cors.value));
                 initialCorsAllowOrigins.current = cors.value;
+            }
+            if (modelFilterSetting) {
+                queueMicrotask(() => setModelFilter(modelFilterSetting.value));
+                initialModelFilter.current = modelFilterSetting.value;
             }
         }
     }, [settings]);
@@ -55,6 +60,8 @@ export function SettingSystem() {
                     initialStatsSaveInterval.current = value;
                 } else if (key === SettingKey.CORSAllowOrigins) {
                     initialCorsAllowOrigins.current = value;
+                } else if (key === SettingKey.ModelFilter) {
+                    initialModelFilter.current = value;
                 }
             }
         });
@@ -152,30 +159,50 @@ export function SettingSystem() {
                 />
             </div>
 
+            {/* 全局模型过滤 */}
+            <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                    <Filter className="h-5 w-5 text-muted-foreground" />
+                    <span className="text-sm font-medium">{t('modelFilter.label')}</span>
+                    <Tooltip>
+                        <TooltipTrigger asChild>
+                            <HelpCircle className="size-4 text-muted-foreground cursor-help" />
+                        </TooltipTrigger>
+                        <TooltipContent side="top" sideOffset={10} align="center">
+                            {t('modelFilter.hint')}
+                        </TooltipContent>
+                    </Tooltip>
+                </div>
+                <Input
+                    value={modelFilter}
+                    onChange={(e) => setModelFilter(e.target.value)}
+                    onBlur={() => handleSave('model_filter', modelFilter, initialModelFilter.current)}
+                    placeholder={t('modelFilter.placeholder')}
+                    className="w-48 rounded-xl"
+                />
+            </div>
+
             {/* CORS 跨域白名单 */}
             <div className="flex items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
                     <Shield className="h-5 w-5 text-muted-foreground" />
                     <span className="text-sm font-medium">{t('corsAllowOrigins.label')}</span>
-                    <TooltipProvider>
-                        <Tooltip>
-                            <TooltipTrigger asChild>
-                                <HelpCircle className="size-4 text-muted-foreground cursor-help" />
-                            </TooltipTrigger>
-                            <TooltipContent>
-                                {t('corsAllowOrigins.hint')}
-                                <br />
-                                {t('corsAllowOrigins.example')}
-                            </TooltipContent>
-                        </Tooltip>
-                    </TooltipProvider>
+                    <Tooltip>
+                        <TooltipTrigger asChild>
+                            <HelpCircle className="size-4 text-muted-foreground cursor-help" />
+                        </TooltipTrigger>
+                        <TooltipContent side="top" sideOffset={10} align="center">
+                            {t('corsAllowOrigins.hint')}
+                            <br />
+                            {t('corsAllowOrigins.example')}
+                        </TooltipContent>
+                    </Tooltip>
                 </div>
                 <Popover>
                     <PopoverTrigger asChild>
                         <button
                             type="button"
                             className="border-input focus-visible:border-ring focus-visible:ring-ring/50 w-48 min-h-9 rounded-xl border bg-transparent px-3 py-2 text-left text-sm shadow-xs transition-[color,box-shadow] outline-none focus-visible:ring-[3px]"
-                            title={corsAllowOriginsDisplay}
                         >
                             <span className={`block overflow-hidden text-ellipsis whitespace-nowrap ${corsAllowOriginsList.length === 0 ? 'text-muted-foreground' : ''}`}>
                                 {corsAllowOriginsDisplay}

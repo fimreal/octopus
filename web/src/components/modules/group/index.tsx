@@ -1,28 +1,64 @@
-'use client';
-
 import { useMemo } from 'react';
+import { ArrowUpAZ } from 'lucide-react';
+import { useTranslations } from 'use-intl';
 import { GroupCard } from './Card';
-import { useGroupList } from '@/api/endpoints/group';
-import { useSearchStore, useToolbarViewOptionsStore } from '@/components/modules/toolbar';
+import { CreateDialogContent } from './Create';
+import { useRuntimeClock } from './MemberStatus';
+import { useGroupList } from '@/api/group';
+import { PageActions, usePageActionsStore } from '@/components/common/PageActions';
 import { VirtualizedGrid } from '@/components/common/VirtualizedGrid';
 
+// GroupActions 向稳定顶栏提供分组页面的搜索、视图选项和创建入口。
+export function GroupActions() {
+    const t = useTranslations('toolbar');
+    const searchTerm = usePageActionsStore((state) => state.searchTerms.group || '');
+    const sortOrder = usePageActionsStore((state) => state.sortOrders.group === 'desc' ? 'desc' : 'asc');
+    const filter = usePageActionsStore((state) => state.groupFilter);
+    const setSearchTerm = usePageActionsStore((state) => state.setSearchTerm);
+    const setSort = usePageActionsStore((state) => state.setSort);
+    const setFilter = usePageActionsStore((state) => state.setGroupFilter);
+
+    return (
+        <PageActions
+            searchTerm={searchTerm}
+            onSearchTermChange={(value) => setSearchTerm('group', value)}
+            sortOptions={[
+                { value: 'asc', label: t('popover.nameAsc'), icon: ArrowUpAZ },
+                { value: 'desc', label: t('popover.nameDesc'), icon: ArrowUpAZ },
+            ]}
+            sortValue={sortOrder}
+            onSortChange={(value) => {
+                if (value === 'asc' || value === 'desc') setSort('group', value);
+            }}
+            filterOptions={[
+                { value: 'all', label: t('popover.filter.group.all') },
+                { value: 'with-members', label: t('popover.filter.group.withMembers') },
+                { value: 'empty', label: t('popover.filter.group.empty') },
+            ]}
+            filterValue={filter}
+            onFilterChange={(value) => {
+                if (value === 'all' || value === 'with-members' || value === 'empty') setFilter(value);
+            }}
+        >
+            <CreateDialogContent />
+        </PageActions>
+    );
+}
+
+// Group 渲染分组列表正文。
 export function Group() {
-    const { data: groups } = useGroupList();
-    const pageKey = 'group' as const;
-    const searchTerm = useSearchStore((s) => s.getSearchTerm(pageKey));
-    const sortField = useToolbarViewOptionsStore((s) => s.getSortField(pageKey));
-    const sortOrder = useToolbarViewOptionsStore((s) => s.getSortOrder(pageKey));
-    const filter = useToolbarViewOptionsStore((s) => s.groupFilter);
+    const { data: groups } = useGroupList(true, true);
+    const runtimeNow = useRuntimeClock(groups);
+    const searchTerm = usePageActionsStore((state) => state.searchTerms.group || '');
+    const sortOrder = usePageActionsStore((state) => state.sortOrders.group === 'desc' ? 'desc' : 'asc');
+    const filter = usePageActionsStore((state) => state.groupFilter);
 
     const sortedGroups = useMemo(() => {
         if (!groups) return [];
-        return [...groups].sort((a, b) => {
-            const diff = sortField === 'name'
-                ? a.name.localeCompare(b.name)
-                : (a.id || 0) - (b.id || 0);
-            return sortOrder === 'asc' ? diff : -diff;
-        });
-    }, [groups, sortField, sortOrder]);
+        return [...groups].sort((a, b) =>
+            sortOrder === 'asc' ? a.name.localeCompare(b.name) : b.name.localeCompare(a.name)
+        );
+    }, [groups, sortOrder]);
 
     const visibleGroups = useMemo(() => {
         const term = searchTerm.toLowerCase().trim();
@@ -39,8 +75,14 @@ export function Group() {
             items={visibleGroups}
             columns={{ default: 1, md: 2, lg: 3 }}
             estimateItemHeight={520}
-            getItemKey={(group, index) => group.id ?? `group-${index}`}
-            renderItem={(group) => <GroupCard group={group} />}
+            getItemKey={(group) => group.id}
+            renderItem={(group) => {
+                let deadline = group.runtime.affinity_until;
+                for (const cooldownUntil of Object.values(group.runtime.cooldowns)) {
+                    deadline = Math.max(deadline, cooldownUntil);
+                }
+                return <GroupCard group={group} now={deadline > runtimeNow ? runtimeNow : deadline} />;
+            }}
         />
     );
 }

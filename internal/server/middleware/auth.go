@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bestruirui/octopus/internal/conf"
 	"github.com/bestruirui/octopus/internal/op"
 	"github.com/bestruirui/octopus/internal/server/auth"
 	"github.com/bestruirui/octopus/internal/server/resp"
@@ -14,13 +13,14 @@ import (
 
 func Auth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		token := c.GetHeader("Authorization")
-		if token == "" {
-			resp.Error(c, http.StatusBadRequest, resp.ErrBadRequest)
+		token, err := c.Cookie("auth")
+		if err != nil || token == "" {
+			resp.Error(c, http.StatusUnauthorized, resp.ErrUnauthorized)
 			c.Abort()
 			return
 		}
-		if !auth.VerifyJWTToken(strings.TrimPrefix(token, "Bearer ")) {
+		if !auth.VerifyJWTToken(token) {
+			c.SetCookie("auth", "", -1, "/", "", false, false)
 			resp.Error(c, http.StatusUnauthorized, resp.ErrUnauthorized)
 			c.Abort()
 			return
@@ -32,14 +32,11 @@ func Auth() gin.HandlerFunc {
 func APIKeyAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var apiKey string
-		var requestType string
 
 		if key := c.Request.Header.Get("x-api-key"); key != "" {
 			apiKey = key
-			requestType = "anthropic"
-		} else if auth := c.Request.Header.Get("Authorization"); auth != "" {
-			apiKey = strings.TrimPrefix(auth, "Bearer ")
-			requestType = "openai"
+		} else if authorization := c.Request.Header.Get("Authorization"); authorization != "" {
+			apiKey = strings.TrimPrefix(authorization, "Bearer ")
 		}
 
 		if apiKey == "" {
@@ -48,11 +45,6 @@ func APIKeyAuth() gin.HandlerFunc {
 			return
 		}
 
-		if !strings.HasPrefix(apiKey, "sk-"+conf.APP_NAME+"-") {
-			resp.Error(c, http.StatusUnauthorized, resp.ErrUnauthorized)
-			c.Abort()
-			return
-		}
 		apiKeyObj, err := op.APIKeyGetByAPIKey(apiKey, c.Request.Context())
 		if err != nil {
 			resp.Error(c, http.StatusUnauthorized, resp.ErrUnauthorized)
@@ -75,7 +67,6 @@ func APIKeyAuth() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		c.Set("request_type", requestType)
 		c.Set("supported_models", apiKeyObj.SupportedModels)
 		c.Set("api_key_id", apiKeyObj.ID)
 		c.Next()

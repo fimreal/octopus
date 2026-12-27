@@ -10,7 +10,7 @@ import (
 	"github.com/bestruirui/octopus/internal/db"
 	"github.com/bestruirui/octopus/internal/model"
 	"github.com/bestruirui/octopus/internal/utils/cache"
-	"github.com/bestruirui/octopus/internal/utils/log"
+	"github.com/charmbracelet/log"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -24,13 +24,14 @@ var statsTotalCacheLock sync.RWMutex
 var statsHourlyCache [24]model.StatsHourly
 var statsHourlyCacheLock sync.RWMutex
 
-var statsChannelCache = cache.New[int, model.StatsChannel](16)
-var statsChannelCacheNeedUpdate = make(map[int]struct{})
-var statsChannelCacheNeedUpdateLock sync.Mutex
+var channelStatsNeedUpdate = make(map[int]struct{}) // 等待持久化的渠道 ID。
+var channelStatsNeedUpdateLock sync.Mutex           // 保护渠道统计累加和待写集合。
 
-var statsModelCache = cache.New[int, model.StatsModel](16)
-var statsModelCacheNeedUpdate = make(map[int]struct{})
-var statsModelCacheNeedUpdateLock sync.Mutex
+var channelModelStatsNeedUpdate = make(map[int]struct{}) // 等待持久化的渠道模型 ID。
+var channelModelStatsNeedUpdateLock sync.Mutex           // 保护渠道模型统计累加和待写集合。
+
+var channelKeyStatsNeedUpdate = make(map[int]struct{}) // 等待持久化的渠道凭据 ID。
+var channelKeyStatsNeedUpdateLock sync.Mutex           // 保护渠道凭据统计累加和待写集合。
 
 var statsAPIKeyCache = cache.New[int, model.StatsAPIKey](16)
 var statsAPIKeyCacheNeedUpdate = make(map[int]struct{})
@@ -66,31 +67,45 @@ func StatsSaveDB(ctx context.Context) error {
 	hourlyAll := statsHourlyCache
 	statsHourlyCacheLock.RUnlock()
 
-	statsChannelCacheNeedUpdateLock.Lock()
-	channelIDs := make([]int, 0, len(statsChannelCacheNeedUpdate))
-	for id := range statsChannelCacheNeedUpdate {
-		channelIDs = append(channelIDs, id)
-	}
-	statsChannelCacheNeedUpdate = make(map[int]struct{})
-	statsChannelCacheNeedUpdateLock.Unlock()
+	channelIDs := drainDirtySet(&channelStatsNeedUpdateLock, channelStatsNeedUpdate)
+	modelIDs := drainDirtySet(&channelModelStatsNeedUpdateLock, channelModelStatsNeedUpdate)
+	keyIDs := drainDirtySet(&channelKeyStatsNeedUpdateLock, channelKeyStatsNeedUpdate)
+	apiKeyIDs := drainDirtySet(&statsAPIKeyCacheNeedUpdateLock, statsAPIKeyCacheNeedUpdate)
 
-	statsModelCacheNeedUpdateLock.Lock()
-	modelIDs := make([]int, 0, len(statsModelCacheNeedUpdate))
-	for id := range statsModelCacheNeedUpdate {
-		modelIDs = append(modelIDs, id)
+	if err := persistStatsSnapshots(ctx, totalSnap, dailySnap, hourlyAll, channelIDs, modelIDs, keyIDs, apiKeyIDs); err != nil {
+		restoreStatsDirty(channelIDs, modelIDs, keyIDs, apiKeyIDs)
+		return err
 	}
-	statsModelCacheNeedUpdate = make(map[int]struct{})
-	statsModelCacheNeedUpdateLock.Unlock()
+	return nil
+}
 
-	statsAPIKeyCacheNeedUpdateLock.Lock()
-	apiKeyIDs := make([]int, 0, len(statsAPIKeyCacheNeedUpdate))
-	for id := range statsAPIKeyCacheNeedUpdate {
-		apiKeyIDs = append(apiKeyIDs, id)
+// drainDirtySet 取出并清空一个待写集合。
+func drainDirtySet(lock *sync.Mutex, set map[int]struct{}) []int {
+	lock.Lock()
+	defer lock.Unlock()
+	ids := make([]int, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+		delete(set, id)
 	}
-	statsAPIKeyCacheNeedUpdate = make(map[int]struct{})
-	statsAPIKeyCacheNeedUpdateLock.Unlock()
+	return ids
+}
 
-	return persistStatsSnapshots(ctx, totalSnap, dailySnap, hourlyAll, channelIDs, modelIDs, apiKeyIDs)
+// restoreDirtySet 把一批主键放回待写集合, 用于持久化失败后重试。
+func restoreDirtySet(lock *sync.Mutex, set map[int]struct{}, ids []int) {
+	lock.Lock()
+	defer lock.Unlock()
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+}
+
+// restoreStatsDirty 在统计持久化失败后恢复本批待写标记。
+func restoreStatsDirty(channelIDs, modelIDs, keyIDs, apiKeyIDs []int) {
+	restoreDirtySet(&channelStatsNeedUpdateLock, channelStatsNeedUpdate, channelIDs)
+	restoreDirtySet(&channelModelStatsNeedUpdateLock, channelModelStatsNeedUpdate, modelIDs)
+	restoreDirtySet(&channelKeyStatsNeedUpdateLock, channelKeyStatsNeedUpdate, keyIDs)
+	restoreDirtySet(&statsAPIKeyCacheNeedUpdateLock, statsAPIKeyCacheNeedUpdate, apiKeyIDs)
 }
 
 func persistStatsSnapshots(
@@ -100,6 +115,7 @@ func persistStatsSnapshots(
 	hourlyAll [24]model.StatsHourly,
 	channelIDs []int,
 	modelIDs []int,
+	keyIDs []int,
 	apiKeyIDs []int,
 ) error {
 	dbConn := db.GetDB().WithContext(ctx)
@@ -128,21 +144,40 @@ func persistStatsSnapshots(
 	}
 
 	for _, id := range channelIDs {
-		ch, ok := statsChannelCache.Get(id)
+		channel, ok := channelCache.Get(id)
 		if !ok {
 			continue
 		}
-		if result := dbConn.Save(&ch); result.Error != nil {
+		if result := dbConn.Model(&model.Channel{}).
+			Where("id = ?", channel.ID).
+			Select("input_token", "output_token", "input_cost", "output_cost", "wait_time", "request_success", "request_failed").
+			Updates(&channel); result.Error != nil {
 			return result.Error
 		}
 	}
 
 	for _, id := range modelIDs {
-		m, ok := statsModelCache.Get(id)
+		channelModel, ok := channelModelCache.Get(id)
 		if !ok {
 			continue
 		}
-		if result := dbConn.Save(&m); result.Error != nil {
+		if result := dbConn.Model(&model.ChannelModel{}).
+			Where("id = ?", channelModel.ID).
+			Select("input_token", "output_token", "input_cost", "output_cost", "wait_time", "request_success", "request_failed").
+			Updates(&channelModel); result.Error != nil {
+			return result.Error
+		}
+	}
+
+	for _, id := range keyIDs {
+		channelKey, ok := channelKeyCache.Get(id)
+		if !ok {
+			continue
+		}
+		if result := dbConn.Model(&model.ChannelKey{}).
+			Where("id = ?", channelKey.ID).
+			Select("input_token", "output_token", "input_cost", "output_cost", "wait_time", "request_success", "request_failed").
+			Updates(&channelKey); result.Error != nil {
 			return result.Error
 		}
 	}
@@ -172,31 +207,16 @@ func statsSaveDBWithDailyOverride(ctx context.Context, dailyOverride model.Stats
 	hourlyAll := statsHourlyCache
 	statsHourlyCacheLock.RUnlock()
 
-	statsChannelCacheNeedUpdateLock.Lock()
-	channelIDs := make([]int, 0, len(statsChannelCacheNeedUpdate))
-	for id := range statsChannelCacheNeedUpdate {
-		channelIDs = append(channelIDs, id)
-	}
-	statsChannelCacheNeedUpdate = make(map[int]struct{})
-	statsChannelCacheNeedUpdateLock.Unlock()
+	channelIDs := drainDirtySet(&channelStatsNeedUpdateLock, channelStatsNeedUpdate)
+	modelIDs := drainDirtySet(&channelModelStatsNeedUpdateLock, channelModelStatsNeedUpdate)
+	keyIDs := drainDirtySet(&channelKeyStatsNeedUpdateLock, channelKeyStatsNeedUpdate)
+	apiKeyIDs := drainDirtySet(&statsAPIKeyCacheNeedUpdateLock, statsAPIKeyCacheNeedUpdate)
 
-	statsModelCacheNeedUpdateLock.Lock()
-	modelIDs := make([]int, 0, len(statsModelCacheNeedUpdate))
-	for id := range statsModelCacheNeedUpdate {
-		modelIDs = append(modelIDs, id)
+	if err := persistStatsSnapshots(ctx, totalSnap, dailyOverride, hourlyAll, channelIDs, modelIDs, keyIDs, apiKeyIDs); err != nil {
+		restoreStatsDirty(channelIDs, modelIDs, keyIDs, apiKeyIDs)
+		return err
 	}
-	statsModelCacheNeedUpdate = make(map[int]struct{})
-	statsModelCacheNeedUpdateLock.Unlock()
-
-	statsAPIKeyCacheNeedUpdateLock.Lock()
-	apiKeyIDs := make([]int, 0, len(statsAPIKeyCacheNeedUpdate))
-	for id := range statsAPIKeyCacheNeedUpdate {
-		apiKeyIDs = append(apiKeyIDs, id)
-	}
-	statsAPIKeyCacheNeedUpdate = make(map[int]struct{})
-	statsAPIKeyCacheNeedUpdateLock.Unlock()
-
-	return persistStatsSnapshots(ctx, totalSnap, dailyOverride, hourlyAll, channelIDs, modelIDs, apiKeyIDs)
+	return nil
 }
 
 func StatsDailyUpdate(ctx context.Context, metrics model.StatsMetrics) error {
@@ -227,21 +247,6 @@ func StatsTotalUpdate(metrics model.StatsMetrics) error {
 	return nil
 }
 
-func StatsChannelUpdate(channelID int, metrics model.StatsMetrics) error {
-	channelCache, ok := statsChannelCache.Get(channelID)
-	if !ok {
-		channelCache = model.StatsChannel{
-			ChannelID: channelID,
-		}
-	}
-	channelCache.StatsMetrics.Add(metrics)
-	statsChannelCache.Set(channelID, channelCache)
-	statsChannelCacheNeedUpdateLock.Lock()
-	statsChannelCacheNeedUpdate[channelID] = struct{}{}
-	statsChannelCacheNeedUpdateLock.Unlock()
-	return nil
-}
-
 func StatsHourlyUpdate(metrics model.StatsMetrics) error {
 	now := time.Now()
 	nowHour := now.Hour()
@@ -261,22 +266,51 @@ func StatsHourlyUpdate(metrics model.StatsMetrics) error {
 	return nil
 }
 
-func StatsModelUpdate(stats model.StatsModel) error {
-	modelCache, ok := statsModelCache.Get(stats.ID)
+// ChannelModelStatsUpdate 累加渠道模型统计并标记对应模型待持久化。
+func ChannelModelStatsUpdate(channelModelID int, metrics model.StatsMetrics) error {
+	channelModelStatsNeedUpdateLock.Lock()
+	defer channelModelStatsNeedUpdateLock.Unlock()
+	channelModel, ok := channelModelCache.Get(channelModelID)
 	if !ok {
-		modelCache = model.StatsModel{
-			ID: stats.ID,
-		}
+		return nil
 	}
-	modelCache.StatsMetrics.Add(stats.StatsMetrics)
-	statsModelCache.Set(stats.ID, modelCache)
-	statsModelCacheNeedUpdateLock.Lock()
-	statsModelCacheNeedUpdate[stats.ID] = struct{}{}
-	statsModelCacheNeedUpdateLock.Unlock()
+	channelModel.StatsMetrics.Add(metrics)
+	channelModelCache.Set(channelModelID, channelModel)
+	channelModelStatsNeedUpdate[channelModelID] = struct{}{}
+	return nil
+}
+
+// ChannelKeyStatsUpdate 累加渠道凭据统计并标记对应凭据待持久化。
+func ChannelKeyStatsUpdate(channelKeyID int, metrics model.StatsMetrics) error {
+	channelKeyStatsNeedUpdateLock.Lock()
+	defer channelKeyStatsNeedUpdateLock.Unlock()
+	channelKey, ok := channelKeyCache.Get(channelKeyID)
+	if !ok {
+		return nil
+	}
+	channelKey.StatsMetrics.Add(metrics)
+	channelKeyCache.Set(channelKeyID, channelKey)
+	channelKeyStatsNeedUpdate[channelKeyID] = struct{}{}
+	return nil
+}
+
+// ChannelStatsUpdate 累加渠道统计并标记对应渠道待持久化。
+func ChannelStatsUpdate(channelID int, metrics model.StatsMetrics) error {
+	channelStatsNeedUpdateLock.Lock()
+	defer channelStatsNeedUpdateLock.Unlock()
+	channel, ok := channelCache.Get(channelID)
+	if !ok {
+		return nil
+	}
+	channel.StatsMetrics.Add(metrics)
+	channelCache.Set(channelID, channel)
+	channelStatsNeedUpdate[channelID] = struct{}{}
 	return nil
 }
 
 func StatsAPIKeyUpdate(apiKeyID int, metrics model.StatsMetrics) error {
+	statsAPIKeyCacheNeedUpdateLock.Lock()
+	defer statsAPIKeyCacheNeedUpdateLock.Unlock()
 	apiKeyCache, ok := statsAPIKeyCache.Get(apiKeyID)
 	if !ok {
 		apiKeyCache = model.StatsAPIKey{
@@ -285,29 +319,17 @@ func StatsAPIKeyUpdate(apiKeyID int, metrics model.StatsMetrics) error {
 	}
 	apiKeyCache.StatsMetrics.Add(metrics)
 	statsAPIKeyCache.Set(apiKeyID, apiKeyCache)
-	statsAPIKeyCacheNeedUpdateLock.Lock()
 	statsAPIKeyCacheNeedUpdate[apiKeyID] = struct{}{}
-	statsAPIKeyCacheNeedUpdateLock.Unlock()
 	return nil
 }
 
-func StatsChannelDel(id int) error {
-	if _, ok := statsChannelCache.Get(id); !ok {
-		return nil
-	}
-	statsChannelCache.Del(id)
-	statsChannelCacheNeedUpdateLock.Lock()
-	delete(statsChannelCacheNeedUpdate, id)
-	statsChannelCacheNeedUpdateLock.Unlock()
-	return db.GetDB().Delete(&model.StatsChannel{}, id).Error
-}
-
 func StatsAPIKeyDel(id int) error {
+	statsAPIKeyCacheNeedUpdateLock.Lock()
 	if _, ok := statsAPIKeyCache.Get(id); !ok {
+		statsAPIKeyCacheNeedUpdateLock.Unlock()
 		return nil
 	}
 	statsAPIKeyCache.Del(id)
-	statsAPIKeyCacheNeedUpdateLock.Lock()
 	delete(statsAPIKeyCacheNeedUpdate, id)
 	statsAPIKeyCacheNeedUpdateLock.Unlock()
 	return db.GetDB().Delete(&model.StatsAPIKey{}, id).Error
@@ -319,37 +341,19 @@ func StatsTotalGet() model.StatsTotal {
 	return statsTotalCache
 }
 
-func StatsTodayGet() model.StatsDaily {
-	statsDailyCacheLock.RLock()
-	defer statsDailyCacheLock.RUnlock()
-	return statsDailyCache
-}
-
-func StatsChannelGet(id int) model.StatsChannel {
-	stats, ok := statsChannelCache.Get(id)
-	if !ok {
-		tmp := model.StatsChannel{
-			ChannelID: id,
-		}
-		statsChannelCache.Set(id, tmp)
-		statsChannelCacheNeedUpdateLock.Lock()
-		statsChannelCacheNeedUpdate[id] = struct{}{}
-		statsChannelCacheNeedUpdateLock.Unlock()
-		return tmp
-	}
-	return stats
-}
-
 func StatsAPIKeyGet(id int) model.StatsAPIKey {
+	if stats, ok := statsAPIKeyCache.Get(id); ok {
+		return stats
+	}
+	statsAPIKeyCacheNeedUpdateLock.Lock()
+	defer statsAPIKeyCacheNeedUpdateLock.Unlock()
 	stats, ok := statsAPIKeyCache.Get(id)
 	if !ok {
 		tmp := model.StatsAPIKey{
 			APIKeyID: id,
 		}
 		statsAPIKeyCache.Set(id, tmp)
-		statsAPIKeyCacheNeedUpdateLock.Lock()
 		statsAPIKeyCacheNeedUpdate[id] = struct{}{}
-		statsAPIKeyCacheNeedUpdateLock.Unlock()
 		return tmp
 	}
 	return stats
@@ -387,9 +391,11 @@ func StatsHourlyGet() []model.StatsHourly {
 	return result
 }
 
-func StatsGetDaily(ctx context.Context) ([]model.StatsDaily, error) {
+// StatsGetDaily 返回 since 当天及其之后的每日统计, since 为 20060102 格式。
+// 只取窗口内的数据: 界面上的热力图与趋势图都有固定跨度, 全量返回会随运行时长无界增长。
+func StatsGetDaily(ctx context.Context, since string) ([]model.StatsDaily, error) {
 	var statsDaily []model.StatsDaily
-	result := db.GetDB().WithContext(ctx).Find(&statsDaily)
+	result := db.GetDB().WithContext(ctx).Where("date >= ?", since).Order("date").Find(&statsDaily)
 	if result.Error != nil {
 		return nil, result.Error
 	}
@@ -420,12 +426,6 @@ func statsRefreshCache(ctx context.Context) error {
 		loadedTotal.ID = 1
 	}
 
-	var loadedChannels []model.StatsChannel
-	result = dbConn.Find(&loadedChannels)
-	if result.Error != nil {
-		return fmt.Errorf("failed to get channels: %v", result.Error)
-	}
-
 	var loadedHourly []model.StatsHourly
 	result = dbConn.Find(&loadedHourly)
 	if result.Error != nil {
@@ -440,14 +440,6 @@ func statsRefreshCache(ctx context.Context) error {
 	statsTotalCache = loadedTotal
 	statsTotalCacheLock.Unlock()
 
-	statsChannelCache.Clear()
-	statsChannelCacheNeedUpdateLock.Lock()
-	statsChannelCacheNeedUpdate = make(map[int]struct{})
-	statsChannelCacheNeedUpdateLock.Unlock()
-	for _, v := range loadedChannels {
-		statsChannelCache.Set(v.ChannelID, v)
-	}
-
 	var loadedAPIKeys []model.StatsAPIKey
 	result = dbConn.Find(&loadedAPIKeys)
 	if result.Error != nil {
@@ -455,8 +447,9 @@ func statsRefreshCache(ctx context.Context) error {
 	}
 
 	statsAPIKeyCache.Clear()
+	// 就地清空而非重新赋值: drainDirtySet 与 restoreDirtySet 持有该 map 的引用, 换 map 会让它们写到旧对象上。
 	statsAPIKeyCacheNeedUpdateLock.Lock()
-	statsAPIKeyCacheNeedUpdate = make(map[int]struct{})
+	clear(statsAPIKeyCacheNeedUpdate)
 	statsAPIKeyCacheNeedUpdateLock.Unlock()
 	for _, v := range loadedAPIKeys {
 		statsAPIKeyCache.Set(v.APIKeyID, v)

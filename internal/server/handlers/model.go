@@ -27,10 +27,6 @@ func init() {
 				Handle(createLLM),
 		).
 		AddRoute(
-			router.NewRoute("/channel", http.MethodGet).
-				Handle(listLLMByChannel),
-		).
-		AddRoute(
 			router.NewRoute("/update", http.MethodPost).
 				Handle(updateLLM),
 		).
@@ -43,6 +39,10 @@ func init() {
 				Handle(updateLLMPrice),
 		).
 		AddRoute(
+			router.NewRoute("/rebuild-price", http.MethodPost).
+				Handle(rebuildLLMPrice),
+		).
+		AddRoute(
 			router.NewRoute("/last-update-time", http.MethodGet).
 				Handle(getLastUpdateTime),
 		)
@@ -51,31 +51,28 @@ func init() {
 		AddRoute(
 			router.NewRoute("/models", http.MethodGet).
 				Handle(getModelList),
+		).
+		AddRoute(
+			router.NewRoute("/codex/models", http.MethodGet).
+				Handle(getCodexModelCatalog),
 		)
 }
 
-func getModelList(c *gin.Context) {
-	models, err := op.GroupListModel(c.Request.Context())
-	if err != nil {
-		resp.Error(c, http.StatusInternalServerError, err.Error())
-		return
+func listAuthorizedModels(c *gin.Context) []string {
+	models := op.GroupListModel()
+	if allowed, ok := c.Get("supported_models"); ok {
+		if names, _ := allowed.([]string); len(names) > 0 {
+			models = lo.Filter(models, func(m string, _ int) bool {
+				return lo.Contains(names, m)
+			})
+		}
 	}
-	apiKeyId := c.GetInt("api_key_id")
-	apiKey, err := op.APIKeyGet(apiKeyId, c.Request.Context())
-	if err != nil {
-		resp.Error(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if apiKey.SupportedModels != "" {
-		supportedModels := lo.Map(strings.Split(apiKey.SupportedModels, ","), func(s string, _ int) string {
-			return strings.TrimSpace(s)
-		})
-		models = lo.Filter(models, func(m string, _ int) bool {
-			return lo.Contains(supportedModels, m)
-		})
-	}
+	return models
+}
 
-	if c.GetString("request_type") == "anthropic" {
+func getModelList(c *gin.Context) {
+	models := listAuthorizedModels(c)
+	if c.GetHeader("x-api-key") != "" {
 		var anthropicModels []model.AnthropicModel
 		for _, m := range models {
 			anthropicModels = append(anthropicModels, model.AnthropicModel{
@@ -113,27 +110,19 @@ func getModelList(c *gin.Context) {
 }
 
 func listLLM(c *gin.Context) {
-	models, err := op.LLMList(c.Request.Context())
-	if err != nil {
-		resp.Error(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	resp.Success(c, models)
+	resp.Success(c, op.LLMList())
 }
 
-func listLLMByChannel(c *gin.Context) {
-	channels, err := op.ChannelLLMList(c.Request.Context())
-	if err != nil {
-		resp.Error(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	resp.Success(c, channels)
-}
-
+// createLLM 校验并创建自定义模型价格。
 func createLLM(c *gin.Context) {
 	var model model.LLMInfo
 	if err := c.ShouldBindJSON(&model); err != nil {
 		resp.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	model.Name = strings.ToLower(strings.TrimSpace(model.Name))
+	if model.Name == "" {
+		resp.Error(c, http.StatusBadRequest, resp.ErrInvalidParam)
 		return
 	}
 	if err := op.LLMCreate(model, c.Request.Context()); err != nil {
@@ -143,10 +132,16 @@ func createLLM(c *gin.Context) {
 	resp.Success(c, model)
 }
 
+// updateLLM 校验并更新自定义模型价格。
 func updateLLM(c *gin.Context) {
 	var model model.LLMInfo
 	if err := c.ShouldBindJSON(&model); err != nil {
 		resp.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	model.Name = strings.ToLower(strings.TrimSpace(model.Name))
+	if model.Name == "" {
+		resp.Error(c, http.StatusBadRequest, resp.ErrInvalidParam)
 		return
 	}
 	if err := op.LLMUpdate(model, c.Request.Context()); err != nil {
@@ -156,12 +151,18 @@ func updateLLM(c *gin.Context) {
 	resp.Success(c, model)
 }
 
+// deleteLLM 校验模型名并删除自定义模型价格。
 func deleteLLM(c *gin.Context) {
 	var req struct {
 		Name string `json:"name" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		resp.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Name = strings.ToLower(strings.TrimSpace(req.Name))
+	if req.Name == "" {
+		resp.Error(c, http.StatusBadRequest, resp.ErrInvalidParam)
 		return
 	}
 	if err := op.LLMDelete(req.Name, c.Request.Context()); err != nil {
@@ -178,6 +179,28 @@ func updateLLMPrice(c *gin.Context) {
 		return
 	}
 	resp.Success(c, nil)
+}
+
+// rebuildLLMPrice 清理幽灵模型并重新校准数据库中的剩余模型价格。
+func rebuildLLMPrice(c *gin.Context) {
+	ctx := c.Request.Context()
+	if err := op.LLMCleanupGhosts(ctx); err != nil {
+		resp.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	llmInfos := op.LLMList()
+	for i := range llmInfos {
+		llmInfos[i].LLMPrice = model.LLMPrice{}
+		if modelPrice := price.GetLLMPrice(llmInfos[i].Name); modelPrice != nil {
+			llmInfos[i].LLMPrice = *modelPrice
+		}
+	}
+	if err := op.LLMBatchSave(llmInfos, ctx); err != nil {
+		resp.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp.Success(c, gin.H{"count": len(llmInfos)})
 }
 
 func getLastUpdateTime(c *gin.Context) {

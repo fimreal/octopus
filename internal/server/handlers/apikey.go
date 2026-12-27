@@ -53,7 +53,9 @@ func createAPIKey(c *gin.Context) {
 		resp.Error(c, http.StatusBadRequest, resp.ErrInvalidJSON)
 		return
 	}
-	req.APIKey = auth.GenerateAPIKey()
+	if strings.TrimSpace(req.APIKey) == "" {
+		req.APIKey = auth.GenerateAPIKey()
+	}
 	if err := op.APIKeyCreate(&req, c.Request.Context()); err != nil {
 		resp.Error(c, http.StatusInternalServerError, err.Error())
 		return
@@ -105,24 +107,13 @@ func getStatsAPIKeyById(c *gin.Context) {
 		resp.Error(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	models, err := op.GroupListModel(c.Request.Context())
-	if err != nil {
-		resp.Error(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	var modelsString string
-	if info.SupportedModels == "" {
-		modelsString = strings.Join(models, ", ")
-	} else {
-		supportedModels := lo.Map(strings.Split(info.SupportedModels, ","), func(s string, _ int) string {
-			return strings.TrimSpace(s)
-		})
+	models := op.GroupListModel()
+	if len(info.SupportedModels) > 0 {
 		models = lo.Filter(models, func(m string, _ int) bool {
-			return lo.Contains(supportedModels, m)
+			return lo.Contains(info.SupportedModels, m)
 		})
-		modelsString = strings.Join(models, ", ")
 	}
-	info.SupportedModels = modelsString
+	info.SupportedModels = models
 	resp.Success(c, map[string]any{
 		"stats": stats,
 		"info":  info,

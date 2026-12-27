@@ -3,6 +3,7 @@ package op
 import (
 	"context"
 	"fmt"
+	"sort"
 
 	"github.com/bestruirui/octopus/internal/db"
 	"github.com/bestruirui/octopus/internal/model"
@@ -26,19 +27,28 @@ func APIKeyUpdate(key *model.APIKey, ctx context.Context) error {
 	if !ok {
 		return fmt.Errorf("API key not found")
 	}
-	if err := db.GetDB().WithContext(ctx).Omit("api_key").Save(key).Error; err != nil {
+	if key.APIKey == "" {
+		key.APIKey = existing.APIKey
+	}
+	if err := db.GetDB().WithContext(ctx).Save(key).Error; err != nil {
 		return fmt.Errorf("failed to update API key: %w", err)
 	}
-	key.APIKey = existing.APIKey
+	if key.APIKey != existing.APIKey {
+		apiKeyIDMap.Del(existing.APIKey)
+		apiKeyIDMap.Set(key.APIKey, key.ID)
+	}
 	apiKeyCache.Set(key.ID, *key)
 	return nil
 }
 
+// APIKeyList 返回全部 API Key, 按主键升序定序。
+// 设置页不提供排序开关, 而缓存遍历顺序随机, 故顺序须由此处定稿。
 func APIKeyList(ctx context.Context) ([]model.APIKey, error) {
 	keys := make([]model.APIKey, 0, apiKeyCache.Len())
 	for _, apiKey := range apiKeyCache.GetAll() {
 		keys = append(keys, apiKey)
 	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].ID < keys[j].ID })
 	return keys, nil
 }
 

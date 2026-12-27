@@ -6,41 +6,22 @@ import (
 	"github.com/bestruirui/octopus/internal/relay"
 	"github.com/bestruirui/octopus/internal/server/middleware"
 	"github.com/bestruirui/octopus/internal/server/router"
-	"github.com/bestruirui/octopus/internal/transformer/inbound"
-	"github.com/gin-gonic/gin"
+	"github.com/looplj/axonhub/llm"
 )
 
 func init() {
 	router.NewGroupRouter("/v1").
 		Use(middleware.APIKeyAuth()).
-		Use(middleware.RequireJSON()).
 		AddRoute(
 			router.NewRoute("/chat/completions", http.MethodPost).
-				Handle(chat),
+				Handle(relay.Forward(llm.APIFormatOpenAIChatCompletion)),
 		).
 		AddRoute(
 			router.NewRoute("/responses", http.MethodPost).
-				Handle(response),
+				Handle(relay.Forward(llm.APIFormatOpenAIResponse)),
 		).
 		AddRoute(
 			router.NewRoute("/messages", http.MethodPost).
-				Handle(message),
-		).
-		AddRoute(
-			router.NewRoute("/embeddings", http.MethodPost).
-				Handle(embedding),
+				Handle(relay.Forward(llm.APIFormatAnthropicMessage)),
 		)
-}
-
-func chat(c *gin.Context) {
-	relay.Handler(inbound.InboundTypeOpenAIChat, c)
-}
-func response(c *gin.Context) {
-	relay.Handler(inbound.InboundTypeOpenAIResponse, c)
-}
-func message(c *gin.Context) {
-	relay.Handler(inbound.InboundTypeAnthropic, c)
-}
-func embedding(c *gin.Context) {
-	relay.Handler(inbound.InboundTypeOpenAIEmbedding, c)
 }

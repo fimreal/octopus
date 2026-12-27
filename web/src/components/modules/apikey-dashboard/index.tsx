@@ -1,14 +1,11 @@
-'use client';
-
-import { useTranslations } from 'next-intl';
-import { useTheme } from 'next-themes';
-import { toast } from '@/components/common/Toast';
-import { useAPIKeyDashboardStats } from '@/api/endpoints/apikey';
-import { useAuthStore } from '@/api/endpoints/user';
+import { useTranslations } from 'use-intl';
+import { useTheme } from '@/provider/theme';
+import { toast } from 'sonner';
+import { useAPIKeyDashboardStats } from '@/api/apikey';
+import { useAuthStore } from '@/api/user';
 import { useSettingStore } from '@/stores/setting';
 import { AnimatedNumber } from '@/components/common/AnimatedNumber';
 import Logo from '@/components/modules/logo';
-import { PageWrapper } from '@/components/common/PageWrapper';
 import { CopyIconButton } from '@/components/common/CopyButton';
 import { useCopyToClipboard } from '@uidotdev/usehooks';
 import { useCallback } from 'react';
@@ -23,7 +20,6 @@ import {
     LogOut,
     Calendar,
     Wallet,
-    Copy,
     Sun,
     Moon,
     Languages,
@@ -48,10 +44,8 @@ export function APIKeyDashboard() {
             try {
                 await copyToClipboard(text);
                 toast.success(`${label} copied`);
-                return true;
             } catch {
                 toast.error(t('error'));
-                return false;
             }
         },
         [copyToClipboard, t]
@@ -81,14 +75,7 @@ export function APIKeyDashboard() {
     const isExpired = expireAt ? expireAt.isBefore(dayjs()) : false;
     const daysUntilExpire = expireAt ? expireAt.diff(dayjs(), 'day') : null;
 
-    const supportedModels = info.supported_models
-        ? info.supported_models
-            .split(',')
-            .map((m) => m.trim())
-            .filter(Boolean)
-        : [];
-
-    const supportedModelButtons: JSX.Element[] = supportedModels.map((model) => (
+    const supportedModelButtons: JSX.Element[] = info.supported_models.map((model) => (
         <Button
             key={model}
             variant="secondary"
@@ -129,7 +116,7 @@ export function APIKeyDashboard() {
             </header>
 
             <main className="mb-10">
-                <PageWrapper className="space-y-6">
+                <div className="space-y-6">
                     {/* Hero: Identity + Limits */}
                     <div className="overflow-hidden rounded-3xl border bg-card">
                         <div className="grid grid-cols-1 md:grid-cols-2">
@@ -273,7 +260,7 @@ export function APIKeyDashboard() {
                     </div>
 
                     {/* Supported Models */}
-                    {info.supported_models && info.supported_models.trim().length > 0 && (
+                    {info.supported_models.length > 0 && (
                         <div className="rounded-2xl border bg-card p-6">
                             <div className="flex items-center gap-2 mb-4">
                                 <Layers className="w-5 h-5 text-chart-3" />
@@ -284,7 +271,7 @@ export function APIKeyDashboard() {
                             </div>
                         </div>
                     )}
-                </PageWrapper>
+                </div>
             </main>
         </div>
     );

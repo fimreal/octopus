@@ -3,356 +3,240 @@ package op
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sort"
+	"strings"
 
 	"github.com/bestruirui/octopus/internal/db"
 	"github.com/bestruirui/octopus/internal/model"
 	"github.com/bestruirui/octopus/internal/utils/cache"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-var groupCache = cache.New[int, model.Group](16)
-var groupMap = cache.New[string, model.Group](16)
+var (
+	groupCache     = cache.New[int, model.Group](16) // 按主键保存完整分组配置。
+	groupNameIndex = cache.New[string, int](16)      // 客户端模型名对应的分组主键。
+)
 
-func GroupList(ctx context.Context) ([]model.Group, error) {
+// GroupList 返回缓存中的全部分组, 成员已补齐界面展示所需的名称与可用性, 按名称定序。
+// 不含实时路由状态: 路由状态由 Relay 持有, 而 Relay 依赖本包, 故由处理器在返回前补齐。
+// 定序是为 API Key 面板的模型选择器: 那里没有排序开关, 而缓存遍历顺序随机;
+// 分组页自带升降序开关, 会按开关重排, 不依赖此顺序。
+func GroupList() []model.Group {
 	groups := make([]model.Group, 0, groupCache.Len())
 	for _, group := range groupCache.GetAll() {
-		groups = append(groups, group)
+		groups = append(groups, groupSnapshot(group))
 	}
-	return groups, nil
+	sort.Slice(groups, func(i, j int) bool { return groups[i].Name < groups[j].Name })
+	return groups
 }
 
-func GroupListModel(ctx context.Context) ([]string, error) {
-	models := []string{}
-	for _, group := range groupCache.GetAll() {
-		models = append(models, group.Name)
-	}
-	return models, nil
-}
-
-func GroupGet(id int, ctx context.Context) (*model.Group, error) {
+// GroupGet 返回指定分组的读取副本, 成员已补齐界面展示所需的名称与可用性。
+// 不含实时路由状态: 与 GroupList 同理, 由处理器在返回前补齐。
+func GroupGet(id int) (model.Group, error) {
 	group, ok := groupCache.Get(id)
-	if !ok {
-		return nil, fmt.Errorf("group not found")
-	}
-	return &group, nil
-}
-
-func GroupGetEnabledMap(name string, ctx context.Context) (model.Group, error) {
-	group, ok := groupMap.Get(name)
 	if !ok {
 		return model.Group{}, fmt.Errorf("group not found")
 	}
-	if len(group.Items) == 0 {
-		group.Items = nil
-		return group, nil
-	}
+	return groupSnapshot(group), nil
+}
 
-	enabledItems := make([]model.GroupItem, 0, len(group.Items))
-	for _, item := range group.Items {
-		channel, ok := channelCache.Get(item.ChannelID)
-		if !ok || !channel.Enabled {
-			continue
-		}
-		enabledItems = append(enabledItems, item)
+// GroupListModel 返回缓存中的全部分组模型名, 按名称定序。
+// 两个消费方都不提供排序开关: /v1/models 由第三方客户端直接展示, API Key 面板按返回顺序列出可用模型,
+// 而缓存遍历顺序随机, 故顺序须由此处定稿。
+func GroupListModel() []string {
+	models := make([]string, 0, groupCache.Len())
+	for _, group := range groupCache.GetAll() {
+		models = append(models, group.Name)
 	}
-	group.Items = enabledItems
+	sort.Strings(models)
+	return models
+}
+
+// GroupGetByName 返回客户端模型名称对应的分组配置, 供转发选路使用。
+// 渠道或凭据被禁用及授权两侧缺失的成员不参与选路, 重新可用后会在下一轮读取时自动恢复。
+func GroupGetByName(name string) (model.Group, error) {
+	groupID, ok := groupNameIndex.Get(name)
+	if !ok {
+		return model.Group{}, fmt.Errorf("group not found")
+	}
+	group, ok := groupCache.Get(groupID)
+	if !ok {
+		return model.Group{}, fmt.Errorf("group not found")
+	}
+	group = groupSnapshot(group)
+	group.Items = slices.DeleteFunc(group.Items, func(item model.GroupItem) bool { return !item.Available })
 	return group, nil
 }
 
-func GroupCreate(group *model.Group, ctx context.Context) error {
-	if err := db.GetDB().WithContext(ctx).Create(group).Error; err != nil {
-		return err
+// GroupCreate 创建分组及其成员并刷新缓存, 返回创建后的分组。
+// 成员的提交顺序即优先级顺序。
+func GroupCreate(req *model.GroupCreateRequest, ctx context.Context) (*model.Group, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, fmt.Errorf("group name is required")
 	}
-	groupCache.Set(group.ID, *group)
-	groupMap.Set(group.Name, *group)
-	return nil
+	group := model.Group{
+		Name:        name,
+		Mode:        req.Mode,
+		RelayConfig: req.RelayConfig,
+		Items:       make([]model.GroupItem, len(req.Items)),
+	}
+	if group.Mode == "" {
+		group.Mode = model.GroupModeManual
+	}
+	model.NormalizeGroupRelayConfig(&group.RelayConfig)
+	for i, item := range req.Items {
+		group.Items[i] = model.GroupItem{ChannelGrantID: item.ChannelGrantID, Priority: i + 1}
+	}
+	if err := db.GetDB().WithContext(ctx).Create(&group).Error; err != nil {
+		return nil, err
+	}
+	groupCache.Set(group.ID, group)
+	groupNameIndex.Set(group.Name, group.ID)
+	snapshot := groupSnapshot(group)
+	return &snapshot, nil
 }
 
-func GroupUpdate(req *model.GroupUpdateRequest, ctx context.Context) (*model.Group, error) {
-	oldGroup, ok := groupCache.Get(req.ID)
+// GroupUpdate 更新分组配置, 成员和当前成员，并返回刷新后的分组。
+func GroupUpdate(id int, req *model.GroupUpdateRequest, ctx context.Context) (*model.Group, error) {
+	oldGroup, ok := groupCache.Get(id)
 	if !ok {
 		return nil, fmt.Errorf("group not found")
 	}
 	oldName := oldGroup.Name
 
-	tx := db.GetDB().WithContext(ctx).Begin()
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
-
 	var selectFields []string
-	updates := model.Group{ID: req.ID}
-
+	updates := model.Group{ID: id}
 	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if name == "" {
+			return nil, fmt.Errorf("group name is required")
+		}
 		selectFields = append(selectFields, "name")
-		updates.Name = *req.Name
+		updates.Name = name
 	}
 	if req.Mode != nil {
 		selectFields = append(selectFields, "mode")
 		updates.Mode = *req.Mode
 	}
-	if req.MatchRegex != nil {
-		selectFields = append(selectFields, "match_regex")
-		updates.MatchRegex = *req.MatchRegex
-	}
-	if req.FirstTokenTimeOut != nil {
-		selectFields = append(selectFields, "first_token_time_out")
-		updates.FirstTokenTimeOut = *req.FirstTokenTimeOut
-	}
-	if req.SessionKeepTime != nil {
-		selectFields = append(selectFields, "session_keep_time")
-		updates.SessionKeepTime = *req.SessionKeepTime
+	if req.RelayConfig != nil {
+		config := *req.RelayConfig
+		model.NormalizeGroupRelayConfig(&config)
+		selectFields = append(selectFields, "relay_config")
+		updates.RelayConfig = config
 	}
 
-	if len(selectFields) > 0 {
-		if err := tx.Model(&model.Group{}).Where("id = ?", req.ID).Select(selectFields).Updates(&updates).Error; err != nil {
-			tx.Rollback()
-			return nil, fmt.Errorf("failed to update group: %w", err)
-		}
-	}
-
-	// 删除 items
-	if len(req.ItemsToDelete) > 0 {
-		if err := tx.Where("id IN ? AND group_id = ?", req.ItemsToDelete, req.ID).Delete(&model.GroupItem{}).Error; err != nil {
-			tx.Rollback()
-			return nil, fmt.Errorf("failed to delete items: %w", err)
-		}
-	}
-
-	// 批量更新 items
-	if len(req.ItemsToUpdate) > 0 {
-		ids := make([]int, len(req.ItemsToUpdate))
-		priorityCase := "CASE id"
-		weightCase := "CASE id"
-		for i, item := range req.ItemsToUpdate {
-			ids[i] = item.ID
-			priorityCase += fmt.Sprintf(" WHEN %d THEN %d", item.ID, item.Priority)
-			weightCase += fmt.Sprintf(" WHEN %d THEN %d", item.ID, item.Weight)
-		}
-		priorityCase += " END"
-		weightCase += " END"
-
-		if err := tx.Model(&model.GroupItem{}).
-			Where("id IN ? AND group_id = ?", ids, req.ID).
-			Updates(map[string]interface{}{
-				"priority": gorm.Expr(priorityCase),
-				"weight":   gorm.Expr(weightCase),
-			}).Error; err != nil {
-			tx.Rollback()
-			return nil, fmt.Errorf("failed to update items: %w", err)
-		}
-	}
-
-	// 批量新增 items
-	if len(req.ItemsToAdd) > 0 {
-		newItems := make([]model.GroupItem, len(req.ItemsToAdd))
-		for i, item := range req.ItemsToAdd {
-			newItems[i] = model.GroupItem{
-				GroupID:   req.ID,
-				ChannelID: item.ChannelID,
-				ModelName: item.ModelName,
-				Priority:  item.Priority,
-				Weight:    item.Weight,
+	var group model.Group
+	err := db.GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if len(selectFields) > 0 {
+			if err := tx.Model(&model.Group{}).Where("id = ?", id).Select(selectFields).Updates(&updates).Error; err != nil {
+				return fmt.Errorf("failed to update group: %w", err)
 			}
 		}
-		if err := tx.Create(&newItems).Error; err != nil {
-			tx.Rollback()
-			return nil, fmt.Errorf("failed to create items: %w", err)
+		if req.Items != nil {
+			if err := syncGroupItems(tx, id, *req.Items); err != nil {
+				return err
+			}
 		}
-	}
-
-	if err := tx.Commit().Error; err != nil {
-		return nil, fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	// 刷新缓存并返回最新数据
-	if err := groupRefreshCacheByID(req.ID, ctx); err != nil {
+		if err := tx.Preload("Items").First(&group, id).Error; err != nil {
+			return fmt.Errorf("failed to load updated group: %w", err)
+		}
+		// 当前成员在成员集合定稿后才写入: syncGroupItems 会清空指向已删除成员的当前成员,
+		// 先写会被它覆盖; 归属校验同样只对最终集合成立。
+		if req.ActiveItemID != nil {
+			if *req.ActiveItemID != 0 && !slices.ContainsFunc(group.Items, func(item model.GroupItem) bool { return item.ID == *req.ActiveItemID }) {
+				return fmt.Errorf("group item not found")
+			}
+			if err := tx.Model(&model.Group{}).Where("id = ?", id).Update("active_item_id", *req.ActiveItemID).Error; err != nil {
+				return fmt.Errorf("failed to update active item: %w", err)
+			}
+			group.ActiveItemID = *req.ActiveItemID
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 
-	group, _ := groupCache.Get(req.ID)
-	if oldName != "" && oldName != group.Name {
-		groupMap.Del(oldName)
+	sortGroupItems(group.Items)
+	groupCache.Set(group.ID, group)
+	groupNameIndex.Set(group.Name, group.ID)
+	if oldName != group.Name {
+		groupNameIndex.Del(oldName)
 	}
-	return &group, nil
+	snapshot := groupSnapshot(group)
+	return &snapshot, nil
 }
 
+// syncGroupItems 按提交的成员集合新增, 重排与删除分组成员。
+// 成员在分组内按渠道授权唯一, 该授权作为匹配依据, 由此已有成员保留其主键:
+// 主键被分组的当前成员和 Relay 的路由状态引用, 换主键会让人工选择与冷却记录失效。
+// 优先级一律按提交顺序重写, 前端只需提交当前排列, 无需自行算出哪些成员的顺序发生了变化。
+func syncGroupItems(tx *gorm.DB, groupID int, requested []model.GroupItemInput) error {
+	var existing []model.GroupItem
+	if err := tx.Where("group_id = ?", groupID).Find(&existing).Error; err != nil {
+		return fmt.Errorf("failed to load group items: %w", err)
+	}
+	existingByGrant := make(map[int]model.GroupItem, len(existing))
+	for _, item := range existing {
+		existingByGrant[item.ChannelGrantID] = item
+	}
+
+	for priority, requestedItem := range requested {
+		current, ok := existingByGrant[requestedItem.ChannelGrantID]
+		if !ok {
+			newItem := model.GroupItem{GroupID: groupID, ChannelGrantID: requestedItem.ChannelGrantID, Priority: priority + 1}
+			if err := tx.Create(&newItem).Error; err != nil {
+				return fmt.Errorf("failed to create group item: %w", err)
+			}
+			continue
+		}
+		if current.Priority != priority+1 {
+			if err := tx.Model(&model.GroupItem{}).Where("id = ?", current.ID).
+				Update("priority", priority+1).Error; err != nil {
+				return fmt.Errorf("failed to update group item: %w", err)
+			}
+		}
+		delete(existingByGrant, requestedItem.ChannelGrantID)
+	}
+
+	deletedIDs := make([]int, 0, len(existingByGrant))
+	for _, item := range existingByGrant {
+		deletedIDs = append(deletedIDs, item.ID)
+	}
+	if len(deletedIDs) == 0 {
+		return nil
+	}
+	// 被删掉的成员可能正是当前人工指定的成员, 需一并清空, 否则分组会指向一个已不存在的成员。
+	if err := tx.Model(&model.Group{}).
+		Where("id = ? AND active_item_id IN ?", groupID, deletedIDs).
+		Update("active_item_id", 0).Error; err != nil {
+		return fmt.Errorf("failed to clear active item: %w", err)
+	}
+	if err := tx.Delete(&model.GroupItem{}, deletedIDs).Error; err != nil {
+		return fmt.Errorf("failed to delete group items: %w", err)
+	}
+	return nil
+}
+
+// GroupDel 删除分组及其成员，成员删除不会影响被其他分组引用的渠道授权。
 func GroupDel(id int, ctx context.Context) error {
 	group, ok := groupCache.Get(id)
 	if !ok {
 		return fmt.Errorf("group not found")
 	}
-
-	tx := db.GetDB().WithContext(ctx).Begin()
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
-
-	if err := tx.Where("group_id = ?", id).Delete(&model.GroupItem{}).Error; err != nil {
-		tx.Rollback()
-		return fmt.Errorf("failed to delete group items: %w", err)
-	}
-
-	if err := tx.Delete(&model.Group{}, id).Error; err != nil {
-		tx.Rollback()
+	if err := db.GetDB().WithContext(ctx).Delete(&model.Group{}, id).Error; err != nil {
 		return fmt.Errorf("failed to delete group: %w", err)
 	}
-
-	if err := tx.Commit().Error; err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
 	groupCache.Del(id)
-	groupMap.Del(group.Name)
+	groupNameIndex.Del(group.Name)
 	return nil
 }
 
-func GroupItemAdd(item *model.GroupItem, ctx context.Context) error {
-	if _, ok := groupCache.Get(item.GroupID); !ok {
-		return fmt.Errorf("group not found")
-	}
-
-	if err := db.GetDB().WithContext(ctx).Create(item).Error; err != nil {
-		return err
-	}
-
-	return groupRefreshCacheByID(item.GroupID, ctx)
-}
-
-func GroupItemBatchAdd(groupID int, items []model.GroupIDAndLLMName, ctx context.Context) error {
-	if len(items) == 0 {
-		return nil
-	}
-
-	group, ok := groupCache.Get(groupID)
-	if !ok {
-		return fmt.Errorf("group not found")
-	}
-
-	seen := make(map[string]struct{}, len(items))
-	uniq := make([]model.GroupIDAndLLMName, 0, len(items))
-	for _, it := range items {
-		if it.ChannelID == 0 || it.ModelName == "" {
-			continue
-		}
-		k := fmt.Sprintf("%d|%s", it.ChannelID, it.ModelName)
-		if _, exists := seen[k]; exists {
-			continue
-		}
-		seen[k] = struct{}{}
-		uniq = append(uniq, it)
-	}
-	if len(uniq) == 0 {
-		return nil
-	}
-
-	nextPriority := 1
-	for _, gi := range group.Items {
-		if gi.Priority >= nextPriority {
-			nextPriority = gi.Priority + 1
-		}
-	}
-
-	newItems := make([]model.GroupItem, 0, len(uniq))
-	for _, it := range uniq {
-		newItems = append(newItems, model.GroupItem{
-			GroupID:   groupID,
-			ChannelID: it.ChannelID,
-			ModelName: it.ModelName,
-			Priority:  nextPriority,
-			Weight:    1,
-		})
-		nextPriority++
-	}
-
-	if err := db.GetDB().WithContext(ctx).
-		Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "group_id"}, {Name: "channel_id"}, {Name: "model_name"}},
-			DoNothing: true,
-		}).
-		Create(&newItems).Error; err != nil {
-		return fmt.Errorf("failed to create group items: %w", err)
-	}
-
-	return groupRefreshCacheByID(groupID, ctx)
-}
-
-func GroupItemUpdate(item *model.GroupItem, ctx context.Context) error {
-	if err := db.GetDB().WithContext(ctx).Model(item).
-		Select("ModelName", "Priority", "Weight").
-		Updates(item).Error; err != nil {
-		return err
-	}
-
-	return groupRefreshCacheByID(item.GroupID, ctx)
-}
-
-func GroupItemDel(id int, ctx context.Context) error {
-	var item model.GroupItem
-	if err := db.GetDB().WithContext(ctx).First(&item, id).Error; err != nil {
-		return fmt.Errorf("group item not found")
-	}
-
-	if err := db.GetDB().WithContext(ctx).Delete(&item).Error; err != nil {
-		return err
-	}
-
-	return groupRefreshCacheByID(item.GroupID, ctx)
-}
-
-// GroupItemBatchDelByChannelAndModels 根据渠道ID和模型名称批量删除分组项
-func GroupItemBatchDelByChannelAndModels(keys []model.GroupIDAndLLMName, ctx context.Context) error {
-	if len(keys) == 0 {
-		return nil
-	}
-
-	conditions := make([][]interface{}, len(keys))
-	for i, key := range keys {
-		conditions[i] = []interface{}{key.ChannelID, key.ModelName}
-	}
-
-	var groupIDs []int
-	if err := db.GetDB().WithContext(ctx).
-		Model(&model.GroupItem{}).
-		Distinct("group_id").
-		Where("(channel_id, model_name) IN ?", conditions).
-		Pluck("group_id", &groupIDs).Error; err != nil {
-		return fmt.Errorf("failed to find group ids: %w", err)
-	}
-
-	if len(groupIDs) == 0 {
-		return nil
-	}
-
-	if err := db.GetDB().WithContext(ctx).
-		Where("(channel_id, model_name) IN ?", conditions).
-		Delete(&model.GroupItem{}).Error; err != nil {
-		return fmt.Errorf("failed to delete group items: %w", err)
-	}
-
-	if err := groupRefreshCacheByIDs(groupIDs, ctx); err != nil {
-		return fmt.Errorf("failed to refresh group cache: %w", err)
-	}
-
-	return nil
-}
-
-func GroupItemList(groupID int, ctx context.Context) ([]model.GroupItem, error) {
-	var items []model.GroupItem
-	if err := db.GetDB().WithContext(ctx).
-		Where("group_id = ?", groupID).
-		Order("priority ASC").
-		Find(&items).Error; err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
+// groupRefreshCache 从数据库刷新完整分组缓存和名称索引。
+// 缓存只存库内行, 成员的名称与可用性在读取时由 groupSnapshot 现算: 它们随渠道与凭据变化,
+// 存进缓存就得在每次渠道改动后跟着刷新一遍。
 func groupRefreshCache(ctx context.Context) error {
 	groups := []model.Group{}
 	if err := db.GetDB().WithContext(ctx).
@@ -360,39 +244,52 @@ func groupRefreshCache(ctx context.Context) error {
 		Find(&groups).Error; err != nil {
 		return err
 	}
+	groupCache.Clear()
+	groupNameIndex.Clear()
 	for _, group := range groups {
+		sortGroupItems(group.Items)
 		groupCache.Set(group.ID, group)
-		groupMap.Set(group.Name, group)
+		groupNameIndex.Set(group.Name, group.ID)
 	}
 	return nil
 }
 
-func groupRefreshCacheByID(id int, ctx context.Context) error {
-	var group model.Group
-	if err := db.GetDB().WithContext(ctx).
-		Preload("Items").
-		First(&group, id).Error; err != nil {
-		return err
-	}
-	groupCache.Set(group.ID, group)
-	groupMap.Set(group.Name, group)
-	return nil
+// sortGroupItems 按优先级和主键生成稳定的成员顺序。
+func sortGroupItems(items []model.GroupItem) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Priority != items[j].Priority {
+			return items[i].Priority < items[j].Priority
+		}
+		return items[i].ID < items[j].ID
+	})
 }
 
-func groupRefreshCacheByIDs(ids []int, ctx context.Context) error {
-	if len(ids) == 0 {
-		return nil
+// groupSnapshot 为成员补齐授权两侧的名称, 所属渠道与可用性。
+// 可用性在此一次定稿: 渠道与凭据均启用且模型, 凭据均存在时可转发, 否则仍列出该成员但标记不可用,
+// 由此界面无需再按渠道列表回查, 也不会出现前后端各判一套的分歧。
+func groupSnapshot(group model.Group) model.Group {
+	// 成员恒为数组: 读取侧承诺该字段不为 null, 空分组也要给出空数组。
+	group.Items = append(make([]model.GroupItem, 0, len(group.Items)), group.Items...)
+	for i := range group.Items {
+		grant, ok := channelGrantCache.Get(group.Items[i].ChannelGrantID)
+		if !ok {
+			continue
+		}
+		group.Items[i].Protocols = grant.Protocols
+		channelModel, modelOK := channelModelCache.Get(grant.ChannelModelID)
+		channelKey, keyOK := channelKeyCache.Get(grant.ChannelKeyID)
+		if !modelOK || !keyOK {
+			continue
+		}
+		group.Items[i].ChannelID = channelModel.ChannelID
+		group.Items[i].ModelName = channelModel.Name
+		group.Items[i].KeyName = channelKey.Name
+		channel, channelOK := channelCache.Get(channelModel.ChannelID)
+		if !channelOK {
+			continue
+		}
+		group.Items[i].ChannelName = channel.Name
+		group.Items[i].Available = channel.Enabled && channelKey.Enabled
 	}
-	var groups []model.Group
-	if err := db.GetDB().WithContext(ctx).
-		Preload("Items").
-		Where("id IN ?", ids).
-		Find(&groups).Error; err != nil {
-		return err
-	}
-	for _, group := range groups {
-		groupCache.Set(group.ID, group)
-		groupMap.Set(group.Name, group)
-	}
-	return nil
+	return group
 }
